@@ -142,6 +142,13 @@
 }
 
 /* Table */
+.bd-client-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: auto;
+}
+.bd-client-table-scroll > .um__table { min-width: 1400px; }
+.bd-client-table-scroll:focus-visible { outline: 2px solid #00878b; outline-offset: -2px; }
 .um__table { width: 100%; border-collapse: collapse; font-size: 0.8rem; background: transparent; }
 .um__table thead tr { background: #f4f6fb; }
 .um__table th {

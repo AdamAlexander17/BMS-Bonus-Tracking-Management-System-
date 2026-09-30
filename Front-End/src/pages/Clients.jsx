@@ -5,6 +5,7 @@ import PageHeader from '../components/PageHeader/PageHeader';
 import CustomSelect from '../components/CustomSelect/CustomSelect';
 import ConfirmDialog from '../components/ConfirmDialog/ConfirmDialog';
 import Toast from '../components/Toast/Toast';
+import { ClientCommentCell, ClientCommentModal, COMMENT_MAX_LENGTH } from '../components/ClientComment/ClientComment';
 import { getAllClients, updateClient, deleteClient, createClientTransaction, updateClientMonthlyLegitimacy, updateClientPaid } from '../api/clients';
 import { syncExternalTransactions } from '../api/externalTransactions';
 import { formatINR } from './Brokers';
@@ -378,6 +379,7 @@ export default function Clients() {
   const canDelete = hasPerm('client:delete');
   const canSetLegitimacy = canTradingOk;
   const canShowLegitimacy = hasPerm('client:view');
+  const canComment = canUpdate || canTradingOk;
 
   const [clients, setClients] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -395,6 +397,7 @@ export default function Clients() {
   const [amountAction, setAmountAction] = useState(null);
   const [equityAction, setEquityAction] = useState(null);
   const [paidAction, setPaidAction] = useState(null);
+  const [commentAction, setCommentAction] = useState(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showImportMenu, setShowImportMenu] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -467,6 +470,7 @@ export default function Clients() {
         case 'paid_amount': return client.is_paid ? Number(client.paid_amount || 0) : -1;
         case 'legitimacy_status': return client.legitimacy_status || '';
         case 'status': return client.status || '';
+        case 'comment': return client.comment || '';
         case 'transaction_date': return client.transaction_date ? new Date(client.transaction_date).getTime() : 0;
         case 'created_at': return client.created_at ? new Date(client.created_at).getTime() : 0;
         default: return '';
@@ -538,6 +542,12 @@ export default function Clients() {
     setToast({ type: 'success', message: 'Paid amount updated.' });
   };
 
+  const handleCommentSaved = (c) => (comment) => {
+    setCommentAction(null);
+    setClients(prev => prev.map(x => x.id === c.id ? { ...x, comment } : x));
+    setToast({ type: 'success', message: comment ? 'Comment saved.' : 'Comment removed.' });
+  };
+
   const handleEditDone = () => { setEditClient(null); setToast({ type: 'success', message: 'Client updated successfully.' }); fetchClients(); };
   const canAdjust = (c) => c.status === 'Active' && normalizeLegitimacyStatus(c) !== 'declined';
   const formatDate = (str) => { if (!str) return '—'; const parsed = new Date(str.includes('T') ? str : str.replace(' ', 'T')); if (Number.isNaN(parsed.getTime())) return '—'; return parsed.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); };
@@ -559,6 +569,7 @@ export default function Clients() {
       'Transaction Date': c.transaction_date || '',
       'Legitimacy': c.legitimacy_status || 'pending',
       'Status': c.status || '',
+      'Comment': c.comment || '',
       'Created': c.created_at || '',
       'Created By': c.created_by || '',
     }));
@@ -597,6 +608,8 @@ export default function Clients() {
         if (legVal != null) { const leg = String(legVal).trim().toLowerCase(); if (['pending','approved','declined'].includes(leg)) payload.legitimacy_status = leg; }
         const statusVal = row['Status'] ?? row['status'];
         if (statusVal != null) { const st = String(statusVal).trim(); if (st === 'Active' || st === 'Inactive') payload.status = st; else if (st.toLowerCase() === 'active' || st.toLowerCase() === 'inactive') payload.status = st.charAt(0).toUpperCase() + st.slice(1).toLowerCase(); }
+        const commentVal = row['Comment'] ?? row['comment'];
+        if (commentVal != null) payload.comment = String(commentVal).trim().slice(0, COMMENT_MAX_LENGTH);
 
         // Handle deposits and withdrawals via transactions (not direct update)
         const depositedVal = row['Deposited'] ?? row['deposited'] ?? row['deposited_amount'];
@@ -730,7 +743,7 @@ export default function Clients() {
 
         {!loading && !error && (
           <div style={{ flex: 1, overflow: 'auto' }}>
-          <table className="um__table" style={{ minWidth: 1200 }}>
+          <table className="um__table" style={{ minWidth: 1360 }}>
             <thead style={{ position: 'sticky', top: 0, zIndex: 2 }}>
               <tr>
                 <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('name')}>CLIENT <span>{getSortIndicator('name')}</span></button></th>
@@ -748,13 +761,14 @@ export default function Clients() {
                 {canShowLegitimacy && <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('legitimacy_status')}>LEGITIMATE CLIENT <span>{getSortIndicator('legitimacy_status')}</span></button></th>}
                 <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('status')}>STATUS <span>{getSortIndicator('status')}</span></button></th>
                 <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('transaction_date')}>TRANSACTION DATE <span>{getSortIndicator('transaction_date')}</span></button></th>
+                <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('comment')}>COMMENT <span>{getSortIndicator('comment')}</span></button></th>
                 <th style={{ ...thWrapStyle, textAlign: 'left' }}>ACTIONS</th>
               </tr>
             </thead>
 
             <tbody>
               {paged.length === 0 ? (
-                <tr><td colSpan={canShowLegitimacy ? 16 : 15} className="um__empty">No clients found.</td></tr>
+                <tr><td colSpan={canShowLegitimacy ? 17 : 16} className="um__empty">No clients found.</td></tr>
               ) : paged.map(c => (
                 <tr key={c.id}>
                   <td>
@@ -817,6 +831,7 @@ export default function Clients() {
                     )}
                   </td>
                   <td><span className="um__date">{formatDate(c.transaction_date)}</span></td>
+                  <td><ClientCommentCell client={c} canEdit={canComment} onEdit={setCommentAction} onSaved={handleCommentSaved(c)} /></td>
 
                   <td>
                     <div className="um__actions" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 26px)', gap: 4 }}>
@@ -873,6 +888,7 @@ export default function Clients() {
       {amountAction && <AddAmountModal client={amountAction.client} mode={amountAction.mode} selectedMonth={monthFilter} onMonthChange={setMonthFilter} onClose={() => setAmountAction(null)} onUpdated={() => { setAmountAction(null); setToast({ type: 'success', message: `${amountAction.mode === 'deposit' ? 'Deposit' : 'Withdrawal'} added successfully.` }); fetchClients(); }} />}
       {equityAction && <ManageEquityModal client={equityAction} selectedMonth={monthFilter} onMonthChange={setMonthFilter} onClose={() => setEquityAction(null)} onUpdated={() => { setEquityAction(null); setToast({ type: 'success', message: 'Equity updated successfully.' }); fetchClients(); }} />}
       {paidAction && <EditPaidModal client={paidAction} selectedMonth={monthFilter} onMonthChange={setMonthFilter} onClose={() => setPaidAction(null)} onUpdated={handlePaidUpdated(paidAction)} />}
+      {commentAction && <ClientCommentModal client={commentAction} onClose={() => setCommentAction(null)} onSaved={handleCommentSaved(commentAction)} />}
       {confirmState && <ConfirmDialog title={confirmState.title} itemName={confirmState.itemName} bullets={confirmState.bullets} onConfirm={confirmState.onConfirm} onCancel={() => setConfirmState(null)} />}
       {toast && <Toast type={toast.type} message={toast.message} onClose={() => setToast(null)} />}
     </div>

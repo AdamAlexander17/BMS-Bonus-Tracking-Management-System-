@@ -280,6 +280,8 @@ class Client(models.Model):
     equity_amount     = models.DecimalField(max_digits=15, decimal_places=2, default=0)
     legitimacy_status = models.CharField(max_length=20, choices=LEGITIMACY_STATUS_CHOICES, default='pending')
     is_legitimate     = models.BooleanField(default=False)
+    # Free-text note about the client; shared by the Clients and Broker detail views.
+    comment           = models.CharField(max_length=1000, blank=True, default='')
     status            = models.CharField(max_length=10, choices=STATUS_CHOICES, default='Active')
     created_by        = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_clients'

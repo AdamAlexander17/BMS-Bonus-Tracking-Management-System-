@@ -3364,6 +3364,7 @@ def format_client(client):
         'is_paid':           False,
         'paid_amount':       '0',
         'paid_updated_at':   None,
+        'comment':           client.comment or '',
         'status':            client.status,
         'created_by':        client.created_by.username if client.created_by else None,
         'created_at':        client.created_at.strftime('%Y-%m-%d %H:%M:%S'),
@@ -3648,6 +3649,7 @@ def client_list(request, broker_id):
                     'is_paid':           paid_record.is_paid if paid_record else False,
                     'paid_amount':       str(paid_record.paid_amount) if paid_record else '0',
                     'paid_updated_at':   paid_record.updated_at.isoformat() if (paid_record and paid_record.is_paid and paid_record.updated_at) else None,
+                    'comment':           c.comment or '',
                     'status':            c.status,
                     'created_by':        c.created_by.username if c.created_by else None,
                     'created_at':        c.created_at.strftime('%Y-%m-%d %H:%M:%S'),
@@ -3780,6 +3782,7 @@ def client_list_all(request):
                     'is_paid':           paid_record.is_paid if paid_record else False,
                     'paid_amount':       str(paid_record.paid_amount) if paid_record else '0',
                     'paid_updated_at':   paid_record.updated_at.isoformat() if (paid_record and paid_record.is_paid and paid_record.updated_at) else None,
+                    'comment':           c.comment or '',
                     'status':            c.status,
                     'created_by':        c.created_by.username if c.created_by else None,
                     'created_at':        c.created_at.strftime('%Y-%m-%d %H:%M:%S'),
@@ -3861,6 +3864,8 @@ def client_update(request, client_id):
     new_legitimacy_status = request.data.get('legitimacy_status')
     new_is_legitimate     = request.data.get('is_legitimate')
     new_status            = request.data.get('status')
+    # Comments are open to anyone who can reach this endpoint (maker or checker).
+    new_comment           = request.data.get('comment')
 
     touches_core_fields = any(
         v is not None for v in (new_name, new_arc_id, new_status, new_equity_amount)
@@ -3884,7 +3889,17 @@ def client_update(request, client_id):
         'legitimacy_status': client.legitimacy_status,
         'is_legitimate': client.is_legitimate,
         'equity_amount': str(client.equity_amount),
+        'comment': client.comment,
     }
+
+    if new_comment is not None:
+        new_comment = str(new_comment).strip()
+        if len(new_comment) > 1000:
+            return Response(
+                {'success': False, 'message': 'Comment must be 1000 characters or fewer.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        client.comment = new_comment
 
     if new_name is not None:
         new_name = new_name.strip()
@@ -3990,6 +4005,7 @@ def client_update(request, client_id):
                 'status': client.status,
                 'legitimacy_status': client.legitimacy_status,
                 'is_legitimate': client.is_legitimate,
+                'comment': client.comment,
             },
         ),
     )

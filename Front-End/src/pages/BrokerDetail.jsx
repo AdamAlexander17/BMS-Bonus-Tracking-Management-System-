@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import PageHeader from '../components/PageHeader/PageHeader';
+import { ClientCommentCell, ClientCommentModal } from '../components/ClientComment/ClientComment';
 import { getBroker, updateBroker } from '../api/brokers';
 import { getBrands } from '../api/brands';
 import { getRmJrmUsers } from '../api/users';
@@ -846,6 +847,7 @@ export default function BrokerDetail() {
   const canManageEquity = hasPerm('client:manage_equity');
   const canAddDeposit   = hasPerm('client:add_deposit');
   const canAddWithdrawal = hasPerm('client:add_withdrawal');
+  const canComment = canClientUpdate || canTradingOk;
   const canClientActions = canClientUpdate || canClientDelete || canViewTxns || canManageEquity || canAddDeposit || canAddWithdrawal;
 
   const [broker, setBroker]   = useState(null);
@@ -857,6 +859,7 @@ export default function BrokerDetail() {
   const [editClient, setEditClient]           = useState(null);
   const [amountAction, setAmountAction]       = useState(null);
   const [equityAction, setEquityAction]       = useState(null);
+  const [commentAction, setCommentAction]     = useState(null);
   const [showEditBroker, setShowEditBroker]   = useState(false);
   const [confirmState, setConfirmState]       = useState(null);
   const [pageSuccess, setPageSuccess]         = useState('');
@@ -1000,6 +1003,8 @@ export default function BrokerDetail() {
           return client.status || '';
         case 'legitimacy_status':
           return client.status === 'Active' ? normalizeLegitimacyStatus(client) : '';
+        case 'comment':
+          return client.comment || '';
         case 'transaction_date':
           return client.transaction_date ? new Date(client.transaction_date).getTime() : null;
         case 'created_at':
@@ -1123,6 +1128,18 @@ export default function BrokerDetail() {
           onUpdated={() => { setEquityAction(null); setPageError(''); setPageSuccess('Equity updated successfully.'); fetchAll(); }}
         />
       )}
+      {commentAction && (
+        <ClientCommentModal
+          client={commentAction}
+          onClose={() => setCommentAction(null)}
+          onSaved={(comment) => {
+            setClients(prev => prev.map(x => x.id === commentAction.id ? { ...x, comment } : x));
+            setCommentAction(null);
+            setPageError('');
+            setPageSuccess(comment ? 'Comment saved.' : 'Comment removed.');
+          }}
+        />
+      )}
       {editClient && (
         <EditClientModal
           client={editClient}
@@ -1185,6 +1202,7 @@ export default function BrokerDetail() {
           </div>
         )}
 
+        <div className="bd-client-table-scroll" role="region" aria-label="Broker clients" tabIndex={0}>
         <table className="um__table">
           <thead>
             <tr>
@@ -1199,12 +1217,13 @@ export default function BrokerDetail() {
               <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('status')}>STATUS <span>{getSortIndicator('status')}</span></button></th>
               {canShowLegitimacy && <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('legitimacy_status')}>LEGITIMATE CLIENT <span>{getSortIndicator('legitimacy_status')}</span></button></th>}
               <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('transaction_date')}>TRANSACTION DATE <span>{getSortIndicator('transaction_date')}</span></button></th>
+              <th style={thWrapStyle}><button type="button" style={sortButtonStyle} onClick={() => handleSort('comment')}>COMMENT <span>{getSortIndicator('comment')}</span></button></th>
               {canClientActions && <th style={{ ...thWrapStyle, width: 100, minWidth: 100, paddingLeft: 4, paddingRight: 8, textAlign: 'left' }}>ACTIONS</th>}
             </tr>
           </thead>
           <tbody>
             {sortedClients.length === 0 ? (
-              <tr><td colSpan={11 + (canShowLegitimacy ? 1 : 0) + (canClientActions ? 1 : 0)} className="um__empty">No clients yet. Click "Add Client" to create the first one.</td></tr>
+              <tr><td colSpan={12 + (canShowLegitimacy ? 1 : 0) + (canClientActions ? 1 : 0)} className="um__empty">No clients yet. Click "Add Client" to create the first one.</td></tr>
             ) : sortedClients.map((c) => {
               const canAdjustAmounts = c.status === 'Active' && normalizeLegitimacyStatus(c) !== 'declined';
 
@@ -1248,6 +1267,11 @@ export default function BrokerDetail() {
                     </td>
                   )}
                   <td><span className="um__date">{formatDate(c.transaction_date)}</span></td>
+                  <td><ClientCommentCell client={c} canEdit={canComment} onEdit={setCommentAction} onSaved={(comment) => {
+                    setClients(prev => prev.map(x => x.id === c.id ? { ...x, comment } : x));
+                    setPageError('');
+                    setPageSuccess('Comment removed.');
+                  }} /></td>
                   {canClientActions && (
                     <td style={{ width: 100, minWidth: 100, paddingLeft: 4, paddingRight: 8, textAlign: 'left' }}>
                       <div className="um__actions" style={{ flexWrap: 'wrap', rowGap: 4, gap: 4, justifyContent: 'flex-start', maxWidth: 88, marginRight: 'auto' }}>
@@ -1340,6 +1364,7 @@ export default function BrokerDetail() {
             })}
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );
