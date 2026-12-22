@@ -385,7 +385,7 @@ export default function Clients() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
-  const [brokerFilter, setBrokerFilter] = useState('all');
+  const [brandFilter, setBrandFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [legitimacyFilter, setLegitimacyFilter] = useState('all');
   const [pageSize, setPageSize] = useState(10);
@@ -437,22 +437,21 @@ export default function Clients() {
     setSearchParams(prev => { const p = new URLSearchParams(prev); if (page > 1) p.set('page', String(page)); else p.delete('page'); return p; }, { replace: true });
   }, [page]);
 
-  const allBrokers = useMemo(() => {
-    const brokerMap = {};
-    clients.forEach(c => { if (c.broker) brokerMap[c.broker.id] = c.broker.name; });
-    return Object.entries(brokerMap).map(([id, name]) => ({ value: id, label: name })).sort((a, b) => a.label.localeCompare(b.label));
-  }, [clients]);
+  const allBrands = useMemo(
+    () => [...new Set(clients.map(c => c.brand).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
+    [clients]
+  );
 
   const filtered = useMemo(() => {
     return clients.filter(c => {
       const q = search.toLowerCase();
       const matchSearch = !q || (c.name || '').toLowerCase().includes(q) || (c.arc_id || '').toLowerCase().includes(q) || (c.broker?.name || '').toLowerCase().includes(q) || (c.broker?.arc_id || '').toLowerCase().includes(q) || (c.created_by || '').toLowerCase().includes(q) || (c.brand || '').toLowerCase().includes(q);
-      const matchBroker = brokerFilter === 'all' || String(c.broker?.id) === brokerFilter;
+      const matchBrand = brandFilter === 'all' || c.brand === brandFilter;
       const matchStatus = statusFilter === 'all' || c.status === statusFilter;
       const matchLegitimacy = legitimacyFilter === 'all' || c.legitimacy_status === legitimacyFilter;
-      return matchSearch && matchBroker && matchStatus && matchLegitimacy;
+      return matchSearch && matchBrand && matchStatus && matchLegitimacy;
     });
-  }, [clients, search, brokerFilter, statusFilter, legitimacyFilter]);
+  }, [clients, search, brandFilter, statusFilter, legitimacyFilter]);
 
   const sorted = useMemo(() => {
     const getSortValue = (client, key) => {
@@ -516,7 +515,7 @@ export default function Clients() {
   const handleToggleStatus = async (c) => {
     if (!canUpdate) return;
     const newStatus = c.status === 'Active' ? 'Inactive' : 'Active';
-    try { const res = await updateClient(c.id, { status: newStatus }); const updated = res.data?.data; setClients(prev => prev.map(x => x.id === c.id ? { ...x, ...updated } : x)); setToast({ type: 'success', message: `Client "${c.name}" set to ${newStatus}.` }); }
+    try { await updateClient(c.id, { status: newStatus }); setClients(prev => prev.map(x => x.id === c.id ? { ...x, status: newStatus } : x)); setToast({ type: 'success', message: `Client "${c.name}" set to ${newStatus}.` }); }
     catch (err) { setToast({ type: 'error', message: err.response?.data?.message || 'Could not update status.' }); }
   };
 
@@ -655,10 +654,10 @@ export default function Clients() {
       <PageHeader
         icon={<ClientIcon />}
         title="Client Management"
-        subtitle={`${clients.length} client${clients.length !== 1 ? 's' : ''} across all brokers`}
+        subtitle={`${clients.length} client${clients.length !== 1 ? 's' : ''} across all brands`}
         actions={
           <>
-            <CustomSelect value={brokerFilter} onChange={(v) => { setBrokerFilter(v); setPage(1); }} placeholder="All Brokers" options={allBrokers} />
+            <CustomSelect value={brandFilter} onChange={(v) => { setBrandFilter(v); setPage(1); }} placeholder="All Brands" options={allBrands.map(b => ({ value: b, label: b }))} />
             <CustomSelect value={legitimacyFilter} onChange={(v) => { setLegitimacyFilter(v); setPage(1); }} placeholder="All Legitimacy" options={legitimacyFilterOptions} />
             <CustomSelect value={statusFilter} onChange={(v) => { setStatusFilter(v); setPage(1); }} placeholder="All Status" options={[{ value: 'Active', label: 'Active' }, { value: 'Inactive', label: 'Inactive' }]} />
             <button

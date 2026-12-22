@@ -1430,6 +1430,17 @@ def delete_user(request, user_id):
 
     assert_same_brand(request, user)
 
+    # A relationship-manager or joint relationship-manager must be unlinked
+    # from every broker before the user account can be deleted.
+    if user.managed_brokers.exists():
+        return Response(
+            {
+                'success': False,
+                'message': 'Cannot delete user because one or more brokers are linked to this user. Unlink the brokers first.',
+            },
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
     deleted_username = user.username
     user.delete()
     log_audit_event(
@@ -1677,6 +1688,22 @@ def _parse_earning_rate(value):
     if rate < 0 or rate > 100:
         return None, 'earning_rate must be between 0 and 100.'
     return rate.quantize(Decimal('0.01')), None
+
+
+def _effective_legitimacy_map(month_start, **client_filter):
+    """Map client_id -> legitimacy status in effect for the given month.
+
+    A status carries forward from the latest month it was set (up to and
+    including `month_start`) until it is changed. Clients that were never
+    marked are absent from the map; callers treat those as 'pending'.
+    """
+    rows = (
+        ClientMonthlyLegitimacy.objects
+        .filter(month__lte=month_start, **client_filter)
+        .order_by('month')
+        .values_list('client_id', 'legitimacy_status')
+    )
+    return dict(rows)  # later months overwrite earlier ones
 
 
 def _earned_from_deposit(deposit, brand, legitimacy_status):
@@ -2534,13 +2561,7 @@ def brokers_by_rm_user(request, user_id):
             client_to_broker = {row['client_id']: row['client__broker_id'] for row in active_client_rows if row['client__broker_id'] in active_broker_ids}
             client_ids = list(client_to_broker.keys())
 
-            monthly_leg_map = {
-                row['client_id']: row['legitimacy_status']
-                for row in ClientMonthlyLegitimacy.objects.filter(
-                    client_id__in=client_ids,
-                    month=month_start,
-                ).values('client_id', 'legitimacy_status')
-            }
+            monthly_leg_map = _effective_legitimacy_map(month_start, client_id__in=client_ids)
 
             client_monthly_deposits = {}
             broker_monthly_withdrawals = {broker_id: Decimal('0') for broker_id in broker_ids}
@@ -2710,6 +2731,28 @@ def _check_broker_access(request, broker):
     return broker.created_by_id == request.user.id
 
 
+def _resolve_broker_brand(data):
+    """Find the brand given as `brand_id` or `brand` (name).
+
+    Returns (brand, error_message); both are None when no brand was supplied.
+    """
+    brand_id = data.get('brand_id')
+    if brand_id not in (None, ''):
+        try:
+            return Brand.objects.get(id=int(brand_id)), None
+        except (TypeError, ValueError, Brand.DoesNotExist):
+            return None, 'Selected brand not found.'
+
+    brand_name = data.get('brand')
+    if brand_name is None:
+        return None, None
+    brand_name = str(brand_name).strip()
+    try:
+        return Brand.objects.get(name=brand_name), None
+    except Brand.DoesNotExist:
+        return None, f'Brand "{brand_name}" not found.'
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def broker_create(request):
@@ -2721,20 +2764,19 @@ def broker_create(request):
 
     arc_id      = request.data.get('arc_id', '').strip()
     name        = request.data.get('name', '').strip()
-    brand_name  = request.data.get('brand', '').strip()
+    has_brand   = bool(request.data.get('brand_id') or request.data.get('brand'))
     rm_user_id  = request.data.get('rm_user_id')
 
-    if not arc_id or not name or not brand_name:
+    if not arc_id or not name or not has_brand:
         return Response(
             {'success': False, 'message': 'ark_id, name, and brand are required.'},
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    try:
-        brand = Brand.objects.get(name=brand_name)
-    except Brand.DoesNotExist:
+    brand, brand_error = _resolve_broker_brand(request.data)
+    if brand_error:
         return Response(
-            {'success': False, 'message': f'Brand "{brand_name}" not found.'},
+            {'success': False, 'message': brand_error},
             status=status.HTTP_400_BAD_REQUEST
         )
 
@@ -2890,7 +2932,6 @@ def broker_update(request, broker_id):
 
     new_arc_id     = request.data.get('arc_id')
     new_name       = request.data.get('name')
-    new_brand_name = request.data.get('brand')
     new_status     = request.data.get('status')
     new_rm_user_id = request.data.get('rm_user_id')
     previous_broker = {
@@ -2913,14 +2954,13 @@ def broker_update(request, broker_id):
     if new_name is not None:
         broker.name = new_name.strip()
 
-    if new_brand_name is not None:
-        try:
-            target_brand = Brand.objects.get(name=new_brand_name.strip())
-        except Brand.DoesNotExist:
-            return Response(
-                {'success': False, 'message': f'Brand "{new_brand_name}" not found.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+    target_brand, brand_error = _resolve_broker_brand(request.data)
+    if brand_error:
+        return Response(
+            {'success': False, 'message': brand_error},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+    if target_brand is not None:
         # Tenant isolation: target brand must be in the actor's brand scope.
         if target_brand.id not in current_brand_ids(request):
             return Response(
@@ -2929,8 +2969,9 @@ def broker_update(request, broker_id):
             )
         broker.brand = target_brand
 
-    if new_rm_user_id is not None:
-        if new_rm_user_id == '':
+    # An explicit null/blank unlinks the RM; omitting the key keeps the current link.
+    if 'rm_user_id' in request.data:
+        if new_rm_user_id in (None, ''):
             broker.rm_user = None
         else:
             try:
@@ -3591,11 +3632,7 @@ def client_list(request, broker_id):
                 else:
                     monthly_withdrawals[txn['client_id']] = txn['total'] or Decimal('0')
 
-            monthly_leg_qs = ClientMonthlyLegitimacy.objects.filter(
-                client__broker=broker,
-                month=month_start,
-            )
-            monthly_leg_map = {ml.client_id: ml.legitimacy_status for ml in monthly_leg_qs}
+            monthly_leg_map = _effective_legitimacy_map(month_start, client__broker=broker)
 
             monthly_equity_qs = ClientMonthlyEquity.objects.filter(
                 client__broker=broker,
@@ -3740,9 +3777,7 @@ def client_list_all(request):
                 else:
                     monthly_withdrawals[txn['client_id']] = txn['total'] or Decimal('0')
 
-            # Get monthly legitimacy statuses
-            monthly_leg_qs = ClientMonthlyLegitimacy.objects.filter(month=month_start)
-            monthly_leg_map = {ml.client_id: ml.legitimacy_status for ml in monthly_leg_qs}
+            monthly_leg_map = _effective_legitimacy_map(month_start)
 
             monthly_equity_qs = ClientMonthlyEquity.objects.filter(month=month_start)
             monthly_equity_map = {me.client_id: Decimal(str(me.equity_amount or 0)) for me in monthly_equity_qs}
@@ -4549,8 +4584,7 @@ def client_monthly_paid_update(request, client_id):
         )
 
     # Determine the legitimacy status for this client/month.
-    monthly_leg = ClientMonthlyLegitimacy.objects.filter(client=client, month=month_date).first()
-    legitimacy_status = monthly_leg.legitimacy_status if monthly_leg else 'pending'
+    legitimacy_status = _effective_legitimacy_map(month_date, client=client).get(client.id, 'pending')
 
     existing = ClientMonthlyPaid.objects.filter(client=client, month=month_date).first()
 

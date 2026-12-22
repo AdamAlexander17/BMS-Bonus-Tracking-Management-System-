@@ -8,13 +8,15 @@ denials, cross-brand access control, and protected deletes).
 Run with:  python manage.py test app
 """
 
+from datetime import datetime, timezone
+
 from rest_framework import status
 from rest_framework.test import APITestCase, APIClient
 from django.urls import reverse
 
 from app.models import (
-    User, Role, Brand, UserBrand, Permission, RolePermission,
-    Broker, Client, UserToken,
+    User, Role, Brand, Permission, RolePermission,
+    Broker, Client, ClientTransaction, UserToken,
 )
 from app.utils import hash_password
 
@@ -24,6 +26,9 @@ ALL_PERM_KEYS = [
     ('broker', 'create'), ('broker', 'view'), ('broker', 'update'), ('broker', 'delete'),
     ('client', 'create'), ('client', 'view'), ('client', 'update'), ('client', 'delete'),
     ('user',   'create'), ('user',   'view'), ('user',   'update'), ('user',   'delete'),
+    ('brand',  'create'), ('brand',  'view'), ('brand',  'update'), ('brand',  'delete'),
+    ('role',   'create'), ('role',   'view'), ('role',   'update'), ('role',   'delete'),
+    ('client', 'trading_ok'),
     ('report', 'view'),
 ]
 
@@ -37,16 +42,22 @@ def _seed_permissions():
     return perms
 
 
+def _create_user(role, **fields):
+    user = User.objects.create(**fields)
+    user.roles.add(role)
+    return user
+
+
 def _auth_payload(user):
     """Build a JWT-like payload accepted by has_perm() / user_brand_names()."""
     return {
         'user_id':     user.id,
         'username':    user.username,
-        'role':        user.role.name,
+        'roles':       user.role_names,
         'brands':      list(user.brands.values_list('name', flat=True)),
         'permissions': [
             f'{rp.permission.module}:{rp.permission.action}'
-            for rp in user.role.role_permissions.select_related('permission').all()
+            for rp in RolePermission.objects.filter(role__in=user.roles.all()).select_related('permission')
         ],
         'type': 'access',
     }
@@ -69,16 +80,15 @@ class BaseAPITestCase(APITestCase):
         cls.brand_b = Brand.objects.create(name='OtherBrand')
 
         # Admin user (linked to brand_a only by default; admin role bypasses brand
-        # checks where applicable, but UserBrand link is required for user-create
+        # checks where applicable, but the brand M2M link is required for user-create
         # to validate brand names through the admin's *own* brand list when used).
-        cls.admin = User.objects.create(
+        cls.admin = _create_user(
             username='admin',
             password=hash_password('admin123'),
             role=cls.admin_role,
             status='Active',
         )
-        UserBrand.objects.create(user=cls.admin, brand=cls.brand_a)
-        UserBrand.objects.create(user=cls.admin, brand=cls.brand_b)
+        cls.admin.brands.set([cls.brand_a, cls.brand_b])
 
     def setUp(self):
         self.client_api = APIClient()
@@ -125,7 +135,7 @@ class AuthTests(BaseAPITestCase):
         self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_login_inactive_user(self):
-        inactive = User.objects.create(
+        inactive = _create_user(
             username='inactive', password=hash_password('p'),
             role=self.admin_role, status='Inactive',
         )
@@ -185,7 +195,7 @@ class BrandTests(BaseAPITestCase):
     def test_brand_full_lifecycle(self):
         # create
         res = self.client_api.post(reverse('brand_create'),
-                                   {'name': 'NewBrand'}, format='json')
+                                   {'name': 'NewBrand', 'code': 'NEW'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         brand_id = res.data['data']['id']
 
@@ -201,7 +211,7 @@ class BrandTests(BaseAPITestCase):
 
         # update
         res = self.client_api.put(reverse('brand_update', args=[brand_id]),
-                                  {'name': 'RenamedBrand'}, format='json')
+                                  {'name': 'RenamedBrand', 'code': 'NEW'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res.data['data']['name'], 'RenamedBrand')
 
@@ -216,7 +226,7 @@ class BrandTests(BaseAPITestCase):
 
     def test_brand_create_duplicate(self):
         res = self.client_api.post(reverse('brand_create'),
-                                   {'name': 'TestBrand'}, format='json')
+                                   {'name': 'TestBrand', 'code': 'TST'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_brand_get_404(self):
@@ -230,7 +240,7 @@ class BrandTests(BaseAPITestCase):
 
     def test_brand_update_duplicate_name(self):
         res = self.client_api.put(reverse('brand_update', args=[self.brand_a.id]),
-                                  {'name': 'OtherBrand'}, format='json')
+                                  {'name': 'OtherBrand', 'code': 'OTH'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_brand_delete_404(self):
@@ -239,7 +249,7 @@ class BrandTests(BaseAPITestCase):
 
     def test_brand_non_admin_forbidden(self):
         non_admin_role = Role.objects.create(name='Viewer')
-        u = User.objects.create(username='viewer', password=hash_password('p'),
+        u = _create_user(username='viewer', password=hash_password('p'),
                                 role=non_admin_role, status='Active')
         self.auth_as(u)
         for method, url in [
@@ -274,7 +284,7 @@ class PermissionTests(BaseAPITestCase):
 
     def test_permissions_non_admin_forbidden(self):
         role = Role.objects.create(name='Plain')
-        u = User.objects.create(username='plain', password=hash_password('p'),
+        u = _create_user(username='plain', password=hash_password('p'),
                                 role=role, status='Active')
         self.auth_as(u)
         res = self.client_api.get(reverse('permission_list'))
@@ -416,7 +426,7 @@ class RoleTests(BaseAPITestCase):
 
     def test_role_endpoints_non_admin_forbidden(self):
         role = Role.objects.create(name='Plain')
-        u = User.objects.create(username='plain', password=hash_password('p'),
+        u = _create_user(username='plain', password=hash_password('p'),
                                 role=role, status='Active')
         self.auth_as(u)
         res = self.client_api.get(reverse('role_list'))
@@ -434,7 +444,7 @@ class UserTests(BaseAPITestCase):
             'username': 'jdoe',
             'password': 'pw12345',
             'role':     'Admin',
-            'brands':   ['TestBrand'],
+            'brand':   'TestBrand',
         }
         res = self.client_api.post(reverse('user_create'), payload, format='json')
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
@@ -454,12 +464,13 @@ class UserTests(BaseAPITestCase):
         res = self.client_api.put(
             reverse('user_update', args=[uid]),
             {'username': 'jdoe2', 'status': 'Inactive',
-             'brands': ['TestBrand', 'OtherBrand'], 'password': 'new-pw'},
+             'brand_ids': [self.brand_a.id, self.brand_b.id], 'password': 'NewPass@123'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res.data['data']['username'], 'jdoe2')
         self.assertEqual(res.data['data']['status'], 'Inactive')
+        self.assertEqual(User.objects.get(id=uid).brands.count(), 2)
 
         # delete
         res = self.client_api.delete(reverse('user_delete', args=[uid]))
@@ -475,7 +486,7 @@ class UserTests(BaseAPITestCase):
         res = self.client_api.post(
             reverse('user_create'),
             {'username': 'admin', 'password': 'p', 'role': 'Admin',
-             'brands': ['TestBrand']},
+             'brand': 'TestBrand'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
@@ -484,7 +495,7 @@ class UserTests(BaseAPITestCase):
         res = self.client_api.post(
             reverse('user_create'),
             {'username': 'u1', 'password': 'p', 'role': 'NoSuchRole',
-             'brands': ['TestBrand']},
+             'brand': 'TestBrand'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
@@ -493,7 +504,7 @@ class UserTests(BaseAPITestCase):
         res = self.client_api.post(
             reverse('user_create'),
             {'username': 'u2', 'password': 'p', 'role': 'Admin',
-             'brands': ['NoSuchBrand']},
+             'brand': 'NoSuchBrand'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
@@ -508,36 +519,76 @@ class UserTests(BaseAPITestCase):
         self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_user_update_duplicate_username(self):
-        other = User.objects.create(username='other', password=hash_password('p'),
+        other = _create_user(username='other', password=hash_password('p'),
                                     role=self.admin_role, status='Active')
+        other.brands.set([self.brand_a])
         res = self.client_api.put(reverse('user_update', args=[other.id]),
                                   {'username': 'admin'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_user_update_invalid_status(self):
-        u = User.objects.create(username='tmp', password=hash_password('p'),
+        u = _create_user(username='tmp', password=hash_password('p'),
                                 role=self.admin_role, status='Active')
+        u.brands.set([self.brand_a])
         res = self.client_api.put(reverse('user_update', args=[u.id]),
                                   {'status': 'banned'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_user_update_invalid_role(self):
-        u = User.objects.create(username='tmp', password=hash_password('p'),
+        u = _create_user(username='tmp', password=hash_password('p'),
                                 role=self.admin_role, status='Active')
+        u.brands.set([self.brand_a])
         res = self.client_api.put(reverse('user_update', args=[u.id]),
                                   {'role': 'Nope'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_user_update_invalid_brand(self):
-        u = User.objects.create(username='tmp', password=hash_password('p'),
+        u = _create_user(username='tmp', password=hash_password('p'),
                                 role=self.admin_role, status='Active')
+        u.brands.set([self.brand_a])
         res = self.client_api.put(reverse('user_update', args=[u.id]),
-                                  {'brands': ['Ghost']}, format='json')
+                                  {'brand': 'Ghost'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_user_delete_self_blocked(self):
         res = self.client_api.delete(reverse('user_delete', args=[self.admin.id]))
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_user_delete_linked_broker_blocked_until_unlinked(self):
+        u = User.objects.create(username='linked-rm', password=hash_password('p'),
+                                status='Active')
+        u.brands.set([self.brand_a])
+        broker = Broker.objects.create(
+            arc_id='LINK01',
+            name='Linked Broker',
+            brand=self.brand_a,
+            rm_user=u,
+            created_by=self.admin,
+        )
+        Client.objects.create(
+            arc_id='LINK-CLIENT',
+            name='Linked Client',
+            broker=broker,
+            created_by=self.admin,
+        )
+
+        res = self.client_api.delete(reverse('user_delete', args=[u.id]))
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('brokers', res.data['message'].lower())
+        self.assertTrue(User.objects.filter(id=u.id).exists())
+        self.assertTrue(Broker.objects.filter(id=broker.id, rm_user=u).exists())
+
+        # Editing other fields must not unlink; an explicit null does.
+        url = reverse('broker_update', args=[broker.id])
+        self.client_api.put(url, {'name': 'Renamed'}, format='json')
+        broker.refresh_from_db()
+        self.assertEqual(broker.rm_user_id, u.id)
+        res = self.client_api.put(url, {'rm_user_id': None}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        res = self.client_api.delete(reverse('user_delete', args=[u.id]))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(User.objects.filter(id=u.id).exists())
 
     def test_user_delete_404(self):
         res = self.client_api.delete(reverse('user_delete', args=[9999]))
@@ -545,7 +596,7 @@ class UserTests(BaseAPITestCase):
 
     def test_user_endpoints_require_permission(self):
         role = Role.objects.create(name='NoPerms')
-        u = User.objects.create(username='np', password=hash_password('p'),
+        u = _create_user(username='np', password=hash_password('p'),
                                 role=role, status='Active')
         self.auth_as(u)
         for method, url in [
@@ -587,10 +638,10 @@ class BrokerTests(BaseAPITestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res.data['data']['arc_id'], 'BRK002')
 
-        # list — broker has no clients yet, so it's filtered out (client_count > 0)
+        # list includes brokers that have no clients yet
         res = self.client_api.get(reverse('broker_list'))
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertNotIn(bid, [b['id'] for b in res.data['data']])
+        self.assertIn(bid, [b['id'] for b in res.data['data']])
 
         # delete (no clients → allowed)
         res = self.client_api.delete(reverse('broker_delete', args=[bid]))
@@ -644,6 +695,29 @@ class BrokerTests(BaseAPITestCase):
                                   {'brand': 'Ghost'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_broker_brand_id_on_create_and_update(self):
+        res = self.client_api.post(
+            reverse('broker_create'),
+            {'arc_id': 'BID001', 'name': 'B', 'brand_id': self.brand_a.id},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        broker = Broker.objects.get(id=res.data['data']['id'])
+        self.assertEqual(broker.brand, self.brand_a)
+
+        url = reverse('broker_update', args=[broker.id])
+        res = self.client_api.put(url, {'brand_id': self.brand_b.id}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        broker.refresh_from_db()
+        self.assertEqual(broker.brand, self.brand_b)
+
+        res = self.client_api.put(url, {'brand_id': 9999}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.admin.brands.set([self.brand_b])
+        res = self.client_api.put(url, {'brand_id': self.brand_a.id}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
     def test_broker_update_invalid_status(self):
         b = Broker.objects.create(arc_id='B4', name='b4', brand=self.brand_a,
                                   created_by=self.admin)
@@ -668,9 +742,9 @@ class BrokerTests(BaseAPITestCase):
 
     def test_broker_endpoints_require_permission(self):
         role = Role.objects.create(name='NoBroker')
-        u = User.objects.create(username='nb', password=hash_password('p'),
+        u = _create_user(username='nb', password=hash_password('p'),
                                 role=role, status='Active')
-        UserBrand.objects.create(user=u, brand=self.brand_a)
+        u.brands.set([self.brand_a])
         self.auth_as(u)
         res = self.client_api.get(reverse('broker_list'))
         self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
@@ -681,9 +755,9 @@ class BrokerTests(BaseAPITestCase):
         role = Role.objects.create(name='Manager')
         for key in ('broker:view', 'broker:update', 'broker:delete', 'broker:create'):
             RolePermission.objects.create(role=role, permission=self.perms[key])
-        u = User.objects.create(username='mgr', password=hash_password('p'),
+        u = _create_user(username='mgr', password=hash_password('p'),
                                 role=role, status='Active')
-        UserBrand.objects.create(user=u, brand=self.brand_a)
+        u.brands.set([self.brand_a])
 
         # broker created on OtherBrand
         other_broker = Broker.objects.create(
@@ -738,13 +812,13 @@ class ClientTests(BaseAPITestCase):
         # update
         res = self.client_api.put(
             reverse('client_update', args=[cid]),
-            {'name': 'Client Two', 'arc_id': 'CL002', 'deposited_amount': 2000,
-             'withdrawal_amount': 50, 'is_legitimate': True, 'status': 'Inactive'},
+            {'name': 'Client Two', 'arc_id': 'CL002',
+             'is_legitimate': True, 'status': 'Inactive'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res.data['data']['arc_id'], 'CL002')
-        self.assertEqual(res.data['data']['earned_amount'], '20.0')
+        self.assertEqual(res.data['data']['earned_amount'], '10.0')
         self.assertTrue(res.data['data']['is_legitimate'])
 
         # delete
@@ -830,15 +904,52 @@ class ClientTests(BaseAPITestCase):
                                   {'status': 'banned'}, format='json')
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_monthly_legitimacy_carries_forward_until_changed(self):
+        self.broker.rm_user = self.admin
+        self.broker.save()
+        c = Client.objects.create(name='Carry', arc_id='CARRY', broker=self.broker,
+                                  created_by=self.admin)
+        for month in (1, 3, 4, 5):
+            t = ClientTransaction.objects.create(client=c, transaction_type='deposit', amount=1000)
+            ClientTransaction.objects.filter(id=t.id).update(
+                created_at=datetime(2026, month, 15, tzinfo=timezone.utc))
+
+        def mark(month, value):
+            res = self.client_api.put(
+                reverse('client_monthly_legitimacy_update', args=[c.id]),
+                {'month': month, 'legitimacy_status': value}, format='json')
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        def check(month, expected, earned):
+            for url in (reverse('client_list_all'), reverse('client_list', args=[self.broker.id])):
+                row = self.client_api.get(url, {'month': month}).data['data'][0]
+                self.assertEqual(row['legitimacy_status'], expected, (url, month))
+                self.assertEqual(float(row['earned_amount']), earned, (url, month))
+            rm = self.client_api.get(
+                reverse('brokers_by_rm_user', args=[self.admin.id]), {'month': month})
+            self.assertEqual(float(rm.data['data'][0]['amount_earned']), earned, month)
+
+        mark('2026-02', 'approved')
+        check('2026-01', 'pending', 0)       # earlier months are unaffected
+        check('2026-04', 'approved', 10)     # skips over unmarked March
+
+        res = self.client_api.put(reverse('client_monthly_paid_update', args=[c.id]),
+                                  {'month': '2026-03', 'is_paid': True}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        mark('2026-04', 'pending')           # an explicit Pending also carries forward
+        check('2026-03', 'approved', 10)
+        check('2026-05', 'pending', 0)
+
     def test_client_delete_404(self):
         res = self.client_api.delete(reverse('client_delete', args=[9999]))
         self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_client_endpoints_require_permission(self):
         role = Role.objects.create(name='NoClient')
-        u = User.objects.create(username='nc', password=hash_password('p'),
+        u = _create_user(username='nc', password=hash_password('p'),
                                 role=role, status='Active')
-        UserBrand.objects.create(user=u, brand=self.brand_a)
+        u.brands.set([self.brand_a])
         self.auth_as(u)
         res = self.client_api.get(reverse('client_list', args=[self.broker.id]))
         self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
@@ -847,9 +958,9 @@ class ClientTests(BaseAPITestCase):
         role = Role.objects.create(name='ClientMgr')
         for key in ('client:view', 'client:update', 'client:delete', 'client:create'):
             RolePermission.objects.create(role=role, permission=self.perms[key])
-        u = User.objects.create(username='cmgr', password=hash_password('p'),
+        u = _create_user(username='cmgr', password=hash_password('p'),
                                 role=role, status='Active')
-        UserBrand.objects.create(user=u, brand=self.brand_a)
+        u.brands.set([self.brand_a])
 
         # broker on the brand user cannot access
         other_broker = Broker.objects.create(
@@ -879,7 +990,7 @@ class FullWorkflowTests(BaseAPITestCase):
         res = self.client_api.post(
             reverse('user_create'),
             {'username': 'workflow_user', 'password': 'pw',
-             'role': 'Admin', 'brands': ['TestBrand']},
+             'role': 'Admin', 'brand': 'TestBrand'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
@@ -897,12 +1008,12 @@ class FullWorkflowTests(BaseAPITestCase):
         for arc in ('WC001', 'WC002'):
             res = self.client_api.post(
                 reverse('client_create', args=[broker_id]),
-                {'arc_id': arc, 'deposited_amount': 1000, 'withdrawal_amount': 200},
+                {'name': arc, 'arc_id': arc, 'deposited_amount': 1000, 'withdrawal_amount': 200},
                 format='json',
             )
             self.assertEqual(res.status_code, status.HTTP_201_CREATED)
 
-        # 4. Broker now appears in the list (client_count > 0)
+        # 4. Broker appears in the list
         res = self.client_api.get(reverse('broker_list'))
         self.assertIn(broker_id, [b['id'] for b in res.data['data']])
 
